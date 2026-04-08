@@ -9,6 +9,7 @@ import {
   tierLabelTr,
   type RiskTier,
 } from "@/lib/risk";
+import type { LabHints } from "@/lib/labHints";
 
 const DISCLAIMER =
   "Bu araç tanı koymaz, tedavi önermez ve yalnızca bilgilendirme / ön tarama amaçlıdır. Sonuçları mutlaka bir hekimle değerlendirin.";
@@ -28,6 +29,8 @@ function tierBadgeClass(tier: RiskTier): string {
   }
 }
 
+type PdfStatus = "idle" | "loading" | "done" | "error";
+
 export default function Home() {
   const [age, setAge] = useState(45);
   const [sex, setSex] = useState<Sex>("unspecified");
@@ -35,6 +38,58 @@ export default function Home() {
   const [hsCrp, setHsCrp] = useState(1);
   const [ldl, setLdl] = useState(100);
   const [lpa, setLpa] = useState(30);
+
+  const [pdfStatus, setPdfStatus] = useState<PdfStatus>("idle");
+  const [pdfText, setPdfText] = useState("");
+  const [pdfHints, setPdfHints] = useState<LabHints>({});
+  const [pdfWarning, setPdfWarning] = useState<string | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+
+  async function onPdfSelected(file: File | null) {
+    setPdfError(null);
+    setPdfWarning(null);
+    setPdfText("");
+    setPdfHints({});
+    if (!file) {
+      setPdfStatus("idle");
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      setPdfStatus("error");
+      setPdfError("Dosya en fazla 8 MB olabilir.");
+      return;
+    }
+    setPdfStatus("loading");
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch("/api/parse-pdf", { method: "POST", body: fd });
+      const data = (await res.json()) as {
+        text?: string;
+        hints?: LabHints;
+        warning?: string | null;
+        error?: string;
+      };
+      if (!res.ok) {
+        setPdfStatus("error");
+        setPdfError(data.error || "PDF işlenemedi.");
+        return;
+      }
+      setPdfText(data.text || "");
+      setPdfHints(data.hints || {});
+      setPdfWarning(data.warning ?? null);
+      setPdfStatus("done");
+    } catch {
+      setPdfStatus("error");
+      setPdfError("Ağ hatası veya sunucu yanıtı okunamadı.");
+    }
+  }
+
+  function applyPdfHints() {
+    if (pdfHints.ldl !== undefined) setLdl(pdfHints.ldl);
+    if (pdfHints.hsCrp !== undefined) setHsCrp(pdfHints.hsCrp);
+    if (pdfHints.lpa !== undefined) setLpa(pdfHints.lpa);
+  }
 
   const { markers, nHigh } = useMemo(
     () => evaluateMarkers(cadPrs, hsCrp, ldl, lpa),
@@ -116,6 +171,69 @@ export default function Home() {
             {THRESHOLDS.hsCrpMgL} mg/L · LDL-C ≥ {THRESHOLDS.ldlMgDl} mg/dL · Lp(a) ≥{" "}
             {THRESHOLDS.lpaMgDl} mg/dL
           </p>
+
+          <div className="mt-4 rounded-lg border border-zinc-200 bg-zinc-50 p-4">
+            <p className="text-sm font-medium text-zinc-800">PDF yükle (isteğe bağlı)</p>
+            <p className="mt-1 text-xs text-zinc-600">
+              Dijital PDF’lerden metin okunur; taranmış raporlarda çalışmayabilir. Otomatik sayı
+              yakalama hatalı olabilir — değerleri kontrol edin. CAD PRS raporda genelde yoktur.
+            </p>
+            <label className="mt-3 flex cursor-pointer flex-col gap-2 text-sm">
+              <span className="sr-only">PDF dosyası seç</span>
+              <input
+                type="file"
+                accept="application/pdf,.pdf"
+                className="text-sm file:mr-3 file:rounded-md file:border-0 file:bg-zinc-900 file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-white"
+                onChange={(e) => {
+                  const f = e.target.files?.[0] ?? null;
+                  void onPdfSelected(f);
+                }}
+              />
+            </label>
+            {pdfStatus === "loading" && (
+              <p className="mt-2 text-sm text-zinc-600">PDF okunuyor…</p>
+            )}
+            {pdfError && (
+              <p className="mt-2 text-sm text-rose-700" role="alert">
+                {pdfError}
+              </p>
+            )}
+            {pdfWarning && (
+              <p className="mt-2 text-sm text-amber-800">{pdfWarning}</p>
+            )}
+            {pdfStatus === "done" && (pdfHints.ldl !== undefined || pdfHints.hsCrp !== undefined || pdfHints.lpa !== undefined) && (
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-sm text-zinc-700">
+                  Metinden öneri:{" "}
+                  {[
+                    pdfHints.ldl !== undefined && `LDL ${pdfHints.ldl}`,
+                    pdfHints.hsCrp !== undefined && `hs-CRP ${pdfHints.hsCrp}`,
+                    pdfHints.lpa !== undefined && `Lp(a) ${pdfHints.lpa}`,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+                <button
+                  type="button"
+                  onClick={applyPdfHints}
+                  className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-medium text-white hover:bg-zinc-800"
+                >
+                  Önerileri forma uygula
+                </button>
+              </div>
+            )}
+            {pdfText.length > 0 && (
+              <details className="mt-3 text-sm">
+                <summary className="cursor-pointer font-medium text-zinc-800">
+                  Çıkarılan metin önizlemesi ({pdfText.length} karakter)
+                </summary>
+                <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded border border-zinc-200 bg-white p-3 text-xs text-zinc-700">
+                  {pdfText.length > 12000 ? `${pdfText.slice(0, 12000)}…` : pdfText}
+                </pre>
+              </details>
+            )}
+          </div>
+
           <div className="mt-4 grid gap-4">
             <label className="flex flex-col gap-2 text-sm">
               <span className="font-medium">CAD PRS (persentil)</span>
